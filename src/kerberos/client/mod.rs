@@ -591,6 +591,17 @@ pub async fn initialize_security_context<'a>(
                             .unwrap_or(&DEFAULT_ENCRYPTION_TYPE);
                         let authenticator_sub_key = generate_random_symmetric_key(enc_type, &mut rand);
 
+                        // The AP-REQ authenticator subkey is the key the peer adopts as the
+                        // session-level key for subsequent per-message protection
+                        // (RFC 4121 section 2.2.2; for SMB see MS-SMB2 3.2.5.3). Publish it as the
+                        // sub-session key now so callers derive keys from what the peer actually
+                        // uses, even when the exchange has no AP-REP round. An AP-REP subkey, if
+                        // one ever arrives, still overrides this below.
+                        // UNTESTED: SMB3 signing key derivation depends on this for peers that
+                        // omit the AP-REP; re-check against a Kerberos-only Samba file server when
+                        // touching AP-REQ subkey handling.
+                        client.encryption_params.sub_session_key = Some(authenticator_sub_key.to_vec().into());
+
                         // the original flag is
                         // GSS_C_MUTUAL_FLAG | GSS_C_REPLAY_FLAG | GSS_C_SEQUENCE_FLAG | GSS_C_CONF_FLAG | GSS_C_INTEG_FLAG
                         // we want to be able to turn of sign and seal, so we leave confidentiality and integrity flags out
@@ -728,6 +739,17 @@ pub async fn initialize_security_context<'a>(
 
                             let output_token = SecurityBuffer::find_buffer_mut(builder.output, BufferType::Token)?;
                             output_token.buffer.write_all(&ap_rep)?;
+                        } else if input_token.buffer.is_empty() {
+                            // RFC 4121 section 3.3: the acceptor returns an AP-REP only when the
+                            // initiator requested mutual authentication. Without it, the security
+                            // context is complete here: the authenticator subkey sent in the
+                            // AP-REQ stays the keying material and sequence numbers start at zero.
+                            if builder.context_requirements.contains(ClientRequestFlags::MUTUAL_AUTH) {
+                                return Err(Error::new(
+                                    ErrorKind::InvalidToken,
+                                    "mutual authentication was requested, but the server sent no AP-REP",
+                                ));
+                            }
                         } else {
                             let ap_rep = decode_ap_rep_message(&input_token.buffer)?;
 
