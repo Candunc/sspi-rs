@@ -494,3 +494,91 @@ mod sealed_wrap_rotation {
         assert_eq!(error.error_type, ErrorKind::MessageAltered);
     }
 }
+
+/// A Kerberos acceptor that does not perform mutual authentication returns no `AP-REP`
+/// (RFC 4121 section 3.3), leaving the AP-REQ authenticator subkey as the keying material.
+/// SMB session setup against a Kerberos-only Samba server is such an exchange.
+mod ap_exchange {
+    use secrecy::ExposeSecret;
+
+    use super::*;
+    use crate::generator::{GeneratorInitSecurityContext, GeneratorState};
+    use crate::kerberos::client::KerberosClientState;
+    use crate::{BufferType, ClientRequestFlags, DataRepresentation, SecurityBuffer, SecurityStatus, SspiImpl};
+
+    /// Drives a client waiting in the AP exchange with the empty token an acceptor sends
+    /// when it omits the `AP-REP`.
+    fn complete_ap_exchange(
+        client: &mut Kerberos,
+        context_requirements: ClientRequestFlags,
+    ) -> crate::Result<crate::InitializeSecurityContextResult> {
+        let mut credentials_handle = None;
+        let mut input = [SecurityBuffer::new(Vec::new(), BufferType::Token)];
+        let mut output = [SecurityBuffer::new(Vec::new(), BufferType::Token)];
+
+        let mut builder = client
+            .initialize_security_context()
+            .with_credentials_handle(&mut credentials_handle)
+            .with_context_requirements(context_requirements)
+            .with_target_data_representation(DataRepresentation::Native)
+            .with_input(&mut input)
+            .with_output(&mut output);
+
+        let mut generator: GeneratorInitSecurityContext<'_> =
+            SspiImpl::initialize_security_context_impl(client, &mut builder)?;
+
+        match generator.start() {
+            GeneratorState::Completed(result) => result,
+            GeneratorState::Suspended(_) => panic!("the AP exchange must not require network I/O"),
+        }
+    }
+
+    #[test]
+    fn an_empty_final_token_completes_the_context_when_mutual_auth_is_not_requested() {
+        let mut client = test_data::fake_client();
+        client.state = KerberosState::Client(Box::new(KerberosClientState::ApExchange));
+        let subkey = client
+            .encryption_params
+            .sub_session_key
+            .as_ref()
+            .expect("the fake client publishes its AP-REQ subkey")
+            .expose_secret()
+            .to_vec();
+
+        let result = complete_ap_exchange(&mut client, ClientRequestFlags::INTEGRITY).unwrap();
+
+        assert_eq!(result.status, SecurityStatus::Ok);
+        assert!(
+            matches!(client.state, KerberosState::Final),
+            "a missing AP-REP must complete the context, not fail it"
+        );
+        assert_eq!(
+            client
+                .encryption_params
+                .sub_session_key
+                .as_ref()
+                .expect("the AP-REQ subkey must stay the keying material")
+                .expose_secret(),
+            subkey.as_slice()
+        );
+        assert_eq!(client.remote_seq_number, 0);
+    }
+
+    #[test]
+    fn an_empty_final_token_is_an_error_when_mutual_auth_is_requested() {
+        let mut client = test_data::fake_client();
+        client.state = KerberosState::Client(Box::new(KerberosClientState::ApExchange));
+
+        let error = complete_ap_exchange(
+            &mut client,
+            ClientRequestFlags::INTEGRITY | ClientRequestFlags::MUTUAL_AUTH,
+        )
+        .expect_err("a requested AP-REP must not be silently accepted as absent");
+
+        assert_eq!(error.error_type, ErrorKind::InvalidToken);
+        assert_eq!(
+            error.description,
+            "mutual authentication was requested, but the server sent no AP-REP"
+        );
+    }
+}
